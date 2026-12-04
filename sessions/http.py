@@ -12,6 +12,10 @@ from control.confirmations import confirm_report
 from control.dispatch import send_command
 from control.reports import receive_report
 from control.store import ControlStore
+from corrections import service as corrections
+from corrections.bus import CorrectionBus
+from corrections.control_store import CorrectionControlStore
+from corrections.playback_store import CorrectionPlaybackStore
 from handover.readback import read_handover
 from handover.signing import issue_handover
 from handover.store import HandoverArchive
@@ -35,6 +39,9 @@ class MuseumRuntime:
     control: ControlStore
     playback: PlaybackLedger
     archive: HandoverArchive
+    correction_control: CorrectionControlStore
+    correction_playback: CorrectionPlaybackStore
+    bus: CorrectionBus
     checkpoint: Callable[[str, str], None] | None = None
 
     def notify(self, point, key):
@@ -58,7 +65,15 @@ def initialize_runtime(data_dir, terminal_ids=('hall-a',), *, checkpoint=None):
     playback.initialize()
     archive = HandoverArchive(directory / 'handovers.sqlite3')
     archive.initialize()
-    return MuseumRuntime(catalog, terminals, SessionAdmission(sessions), control, playback, archive, checkpoint)
+    correction_control = CorrectionControlStore(control.db)
+    correction_control.initialize()
+    correction_playback = CorrectionPlaybackStore(playback.db)
+    correction_playback.initialize()
+    bus = CorrectionBus('http://127.0.0.1:0')
+    return MuseumRuntime(
+        catalog, terminals, SessionAdmission(sessions), control, playback, archive,
+        correction_control, correction_playback, bus, checkpoint,
+    )
 
 
 class MuseumRequestHandler(BaseHTTPRequestHandler):
@@ -116,6 +131,8 @@ class MuseumRequestHandler(BaseHTTPRequestHandler):
                 return get_session(runtime.admission.db, session_id).to_dict()
             case ['handovers', handover_id]:
                 return read_handover(runtime.archive, handover_id)
+            case ['correction-pairs', pair_id]:
+                return corrections.get_pair_view(runtime.correction_control, pair_id)
             case _:
                 raise BusinessError(404, 'route_not_found')
 
@@ -143,6 +160,7 @@ class MuseumRequestHandler(BaseHTTPRequestHandler):
                 return asdict(perform_command(
                     admission, runtime.control, runtime.playback,
                     session_id, body.get('terminal_id'), body.get('command_id'), runtime.notify,
+                    correction_ledger=runtime.correction_playback,
                 ))
             case ['reports']:
                 return asdict(send_report(runtime.playback, body.get('performance_id')))
@@ -157,7 +175,44 @@ class MuseumRequestHandler(BaseHTTPRequestHandler):
                     session_id, body.get('handover_id'), runtime.notify,
                 )
             case ['sessions', closing_id, 'close']:
-                return close_session(admission, runtime.control, runtime.playback, closing_id).to_dict()
+                return close_session(
+                    admission, runtime.control, runtime.playback, closing_id,
+                    correction_store=runtime.correction_control,
+                ).to_dict()
+            case ['correction-pairs']:
+                return corrections.register_pair(
+                    admission, runtime.playback, runtime.control, runtime.correction_control,
+                    runtime.bus, body.get('pair_id'), session_id,
+                    body.get('original_performance_id'), body.get('announcement_text'),
+                    body.get('playback_text'), body.get('beats'),
+                )
+            case ['correction-pairs', pair_id, 'publish']:
+                return corrections.publish_announcement(
+                    runtime.correction_control, runtime.bus, pair_id, body.get('request_id'),
+                )
+            case ['correction-pairs', pair_id, 'play']:
+                return corrections.play_correction(
+                    admission, runtime.correction_playback, runtime.bus,
+                    pair_id, body.get('request_id'), body.get('terminal_id'),
+                )
+            case ['correction-pairs', pair_id, 'withdraw']:
+                return corrections.withdraw_pair(
+                    runtime.correction_control, runtime.bus, pair_id, body.get('request_id'),
+                )
+            case ['internal', 'correction-pairs', 'install']:
+                return corrections.terminal_install(
+                    runtime.correction_playback, body, ledger=runtime.playback,
+                )
+            case ['internal', 'correction-pairs', 'announce']:
+                return corrections.terminal_announce(runtime.correction_playback, body)
+            case ['internal', 'correction-pairs', 'play']:
+                return corrections.control_receive_play(runtime.correction_control, body)
+            case ['internal', 'correction-pairs', 'withdraw']:
+                return corrections.terminal_withdraw(
+                    runtime.correction_playback, body.get('pair_id'), body.get('request_id'),
+                )
+            case ['internal', 'correction-pairs', 'fetch']:
+                return corrections.control_fetch_pair(runtime.correction_control, body.get('pair_id'))
             case _:
                 raise BusinessError(404, 'route_not_found')
 
@@ -169,6 +224,7 @@ class MuseumHTTPServer(ThreadingHTTPServer):
     def __init__(self, port, runtime):
         self.runtime = runtime
         super().__init__(('127.0.0.1', port), MuseumRequestHandler)
+        runtime.bus.base_url = f'http://127.0.0.1:{self.server_port}'
 
 
 def serve(runtime, port=8080):
